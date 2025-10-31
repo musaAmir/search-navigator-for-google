@@ -1,0 +1,61 @@
+{
+    "manifest_version": 3,
+    "name": "Google Search Shortcuts",
+    "version": "1.1.0",
+    "description": "Navigate Google search results with keyboard shortcuts. Use letter keys (I=Images, N=News, M=Maps, etc.) and arrow keys to quickly browse and select search results.",
+    "author": "Amir",
+    "homepage_url": "https://github.com/yourusername/google-search-shortcuts",
+    "icons": {
+      "16": "icon16.png",
+      "32": "icon32.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    },
+    "content_scripts": [
+      {
+        "matches": [
+          "https://www.google.com/search*",
+          "https://google.com/search*"
+        ],
+        "js": ["content.js"],
+        "run_at": "document_end"
+      }
+    ],
+    "permissions": [
+      "activeTab"
+    ],
+    
+    "host_permissions": [
+      "https://www.google.com/*",
+      "https://google.com/*"
+    ],
+    "action": {
+      "default_title": "Google Search Shortcuts",
+      "default_icon": {
+        "16": "icon16.png",
+        "32": "icon32.png",
+        "48": "icon48.png",
+        "128": "icon128.png"
+      }
+    },
+    "commands": {
+      "_execute_action": {
+        "suggested_key": {
+          "default": "Ctrl+Shift+G",
+          "mac": "Command+Shift+G"
+        },
+        "description": "Open Google Search Shortcuts help"
+      }
+    },
+    "web_accessible_resources": [
+      {
+        "resources": ["*.png", "*.css"],
+        "matches": ["https://www.google.com/*"]
+      }
+    ],
+    "content_security_policy": {
+      "extension_pages": "script-src 'self'; object-src 'self'"
+    },
+    "minimum_chrome_version": "88"
+  }
+  
