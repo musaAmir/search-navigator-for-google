@@ -1,698 +1,408 @@
 /**
- * Google Search Shortcuts Extension
- * Provides keyboard shortcuts for navigating Google search results and switching search types
+ * Google Search Shortcuts
+ * Keyboard navigation and search-vertical shortcuts for Google Search.
  */
 
-// ============================================================================
-// CONFIGURATION
-// ============================================================================
-
-/** Maps keyboard shortcuts to Google search type parameters */
 const SEARCH_TYPE_MAP = {
-  'a': null,      // All (removes the search type parameter)
-  'i': 'isch',    // Images
-  'v': 'vid',     // Videos
-  'n': 'nws',     // News
-  'm': 'maps',    // Maps (special handling)
-  's': 'shop',    // Shopping
-  'b': 'bks',     // Books
-  'f': 'finance', // Finance (special handling)
-  'p': 'products', // Products (special handling)
-  'o': 'ai'       // AI Mode (special handling)
+  a: null,
+  i: 'isch',
+  v: 'vid',
+  n: 'nws',
+  s: 'shop',
+  b: 'bks'
 };
 
 const CONFIG = {
   MAX_RESULTS: 20,
-  MIN_RESULT_HEIGHT: 15,
-  MIN_RESULT_WIDTH: 50,
-  INIT_RETRY_DELAY: 50,
-  INIT_MAX_ATTEMPTS: 15,
-  MUTATION_DEBOUNCE: 150,
+  INIT_RETRY_DELAY: 100,
+  INIT_MAX_ATTEMPTS: 20,
+  MUTATION_DEBOUNCE: 200,
   SCROLL_PADDING: 100
 };
 
-// ============================================================================
-// STATE MANAGEMENT
-// ============================================================================
-
-/** Current state of the extension */
 const state = {
-  currentSelectedIndex: 0,
+  currentSelectedIndex: -1,
   searchResults: [],
   selectedElement: null,
-  isInitialized: false,
-  initializationTimeout: null,
-  resultsCache: null,
-  cacheTimestamp: 0,
-  CACHE_DURATION: 100 // Cache results for 100ms to avoid redundant queries
+  initialized: false,
+  mutationTimeout: null
 };
 
-// ============================================================================
-// UTILITY FUNCTIONS
-// ============================================================================
-
-/**
- * Extracts domain from URL
- * @param {string} url - The URL to extract domain from
- * @returns {string} Domain name without 'www.' prefix
- */
-function getDomain(url) {
-  try {
-    const hostname = new URL(url).hostname;
-    return hostname.replace(/^www\./, '');
-  } catch (error) {
-    console.warn('Failed to extract domain from URL:', url, error);
-    return '';
-  }
-}
-
-/**
- * Checks if the current page is a Google search results page
- * @returns {boolean} True if on Google search page
- */
 function isGoogleSearchPage() {
-  return window.location.hostname === 'www.google.com' && 
-         window.location.pathname === '/search';
+  const hostname = window.location.hostname.replace(/^www\./, '');
+  return hostname === 'google.com' && window.location.pathname === '/search';
 }
 
-/**
- * Checks if user is typing in an input field
- * @param {HTMLElement} target - The event target element
- * @returns {boolean} True if target is an input field
- */
-function isInputField(target) {
-  if (!target) return false;
-  
-  const tagName = target.tagName;
-  const isEditable = tagName === 'INPUT' || 
-                     tagName === 'TEXTAREA' || 
-                     target.isContentEditable;
-  
-  return isEditable;
+function isTypingTarget(target) {
+  if (!(target instanceof Element)) return false;
+
+  return Boolean(
+    target.closest(
+      'input, textarea, select, [contenteditable]:not([contenteditable="false"]), ' +
+      '[role="textbox"], [role="searchbox"], [role="combobox"]'
+    )
+  );
 }
 
-/**
- * Checks if a link is a submenu/sitelink (not a main result)
- * @param {HTMLElement} link - The link element to check
- * @param {HTMLElement} container - The container element
- * @returns {boolean} True if link is a submenu
- */
-function isSubmenuLink(link, container) {
-  if (!link || !container) return false;
+function hasModifier(event) {
+  return event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
+}
 
-  // Check if this link is inside a sitelinks section
-  const sitelinksContainer = link.closest('[role="list"]');
-  if (sitelinksContainer) {
-    const parentResult = sitelinksContainer.closest('[data-ved]');
-    if (parentResult?.querySelector('h3')) {
-      return true;
-    }
-  }
-  
-  // Check if this is a small link without an h3 title nearby
-  const hasMainTitle = link.querySelector('h3') || 
-                       link.closest('[data-ved]')?.querySelector('h3');
-  if (!hasMainTitle) {
-    const isInMainContainer = link.closest('[data-ved]')?.querySelector('h3');
-    if (!isInMainContainer) {
-      return true;
-    }
-  }
-  
-  // Check size - filter out very tiny links
-  const rect = link.getBoundingClientRect();
-  if (rect.height < CONFIG.MIN_RESULT_HEIGHT || 
-      rect.width < CONFIG.MIN_RESULT_WIDTH) {
+function shouldExcludeUrl(rawUrl) {
+  try {
+    const url = new URL(rawUrl, window.location.href);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return true;
+
+    const hostname = url.hostname.replace(/^www\./, '');
+    const isGoogleHost = hostname === 'google.com' || hostname.endsWith('.google.com');
+    if (!isGoogleHost) return false;
+
+    return url.pathname === '/url' ||
+      url.pathname === '/search' ||
+      url.pathname.startsWith('/search/');
+  } catch {
     return true;
   }
-  
-  // Check if this is clearly a submenu by comparing with main title
-  const mainTitle = container?.querySelector('h3');
-  if (mainTitle && link !== mainTitle.closest('a')) {
-    const mainTitleRect = mainTitle.closest('a')?.getBoundingClientRect();
-    if (mainTitleRect && rect.height < mainTitleRect.height * 0.6) {
+}
+
+function isVisible(element) {
+  const rect = element.getBoundingClientRect();
+  const style = window.getComputedStyle(element);
+  return rect.width > 50 &&
+    rect.height > 15 &&
+    style.display !== 'none' &&
+    style.visibility !== 'hidden';
+}
+
+function getSearchResults() {
+  const root = document.querySelector('#search') || document.querySelector('main') || document;
+  const results = [];
+  const seenUrls = new Set();
+
+  for (const heading of root.querySelectorAll('h3')) {
+    const link = heading.closest('a[href]');
+    if (!link || !link.href || !isVisible(link) || shouldExcludeUrl(link.href)) continue;
+
+    const normalizedUrl = new URL(link.href, window.location.href).href;
+    if (seenUrls.has(normalizedUrl)) continue;
+
+    results.push(link);
+    seenUrls.add(normalizedUrl);
+    if (results.length >= CONFIG.MAX_RESULTS) break;
+  }
+
+  return results;
+}
+
+function ensureStyles() {
+  if (document.getElementById('gss-styles')) return;
+
+  const style = document.createElement('style');
+  style.id = 'gss-styles';
+  style.textContent = `
+    .gss-selected-result {
+      outline: 3px solid #4285f4 !important;
+      outline-offset: 2px !important;
+      border-radius: 4px !important;
+      box-shadow: 0 2px 8px rgba(66, 133, 244, .3) !important;
+    }
+    #gss-help {
+      position: fixed;
+      z-index: 2147483647;
+      top: 72px;
+      right: 24px;
+      width: min(340px, calc(100vw - 48px));
+      box-sizing: border-box;
+      padding: 18px;
+      border: 1px solid #dadce0;
+      border-radius: 12px;
+      color: #202124;
+      background: #fff;
+      box-shadow: 0 8px 28px rgba(60, 64, 67, .3);
+      font: 14px/1.45 Arial, sans-serif;
+    }
+    #gss-help[hidden] { display: none !important; }
+    #gss-help header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      font-size: 17px;
+      font-weight: 600;
+    }
+    #gss-help button {
+      border: 0;
+      border-radius: 50%;
+      padding: 3px 8px;
+      color: #5f6368;
+      background: transparent;
+      cursor: pointer;
+      font-size: 20px;
+    }
+    #gss-help dl {
+      display: grid;
+      grid-template-columns: max-content 1fr;
+      gap: 7px 14px;
+      margin: 0;
+    }
+    #gss-help dt { font-weight: 600; }
+    #gss-help dd { margin: 0; color: #5f6368; }
+    #gss-help kbd {
+      display: inline-block;
+      min-width: 18px;
+      padding: 1px 5px;
+      border: 1px solid #dadce0;
+      border-radius: 4px;
+      text-align: center;
+      background: #f8f9fa;
+      font: inherit;
+    }
+  `;
+  (document.head || document.documentElement).appendChild(style);
+}
+
+function clearHighlight() {
+  state.selectedElement?.classList.remove('gss-selected-result');
+  state.selectedElement = null;
+}
+
+function highlightResult(index) {
+  clearHighlight();
+  const element = state.searchResults[index];
+  if (!element?.isConnected) return;
+
+  state.selectedElement = element;
+  element.classList.add('gss-selected-result');
+
+  const rect = element.getBoundingClientRect();
+  if (rect.top < CONFIG.SCROLL_PADDING ||
+      rect.bottom > window.innerHeight - CONFIG.SCROLL_PADDING) {
+    element.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+  }
+}
+
+function refreshResults({ preserveSelection = true } = {}) {
+  const selectedUrl = preserveSelection ? state.selectedElement?.href : null;
+  const results = getSearchResults();
+
+  state.searchResults = results;
+  state.initialized = results.length > 0;
+
+  if (!state.initialized) {
+    clearHighlight();
+    state.currentSelectedIndex = -1;
+    return false;
+  }
+
+  if (selectedUrl) {
+    const newIndex = results.findIndex((result) => result.href === selectedUrl);
+    if (newIndex >= 0) {
+      state.currentSelectedIndex = newIndex;
+      highlightResult(newIndex);
       return true;
     }
   }
-  
-  return false;
-}
 
-/**
- * Checks if a URL should be excluded (Google internal links)
- * @param {string} url - The URL to check
- * @param {string} domain - The domain from the URL
- * @returns {boolean} True if URL should be excluded
- */
-function shouldExcludeUrl(url, domain) {
-  if (!url.startsWith('http')) return true;
-  if (!domain) return true;
-  
-  // Exclude Google search/URL redirect links but allow other google.com subdomains
-  return domain.includes('google.com/search') || 
-         domain.includes('google.com/url');
-}
-
-// ============================================================================
-// SEARCH RESULTS COLLECTION
-// ============================================================================
-
-/**
- * Gets all main search result links, filtering out submenus
- * Uses caching to improve performance
- * @returns {Array<HTMLElement>} Array of search result link elements
- */
-function getSearchResults() {
-  const now = Date.now();
-  
-  // Return cached results if still valid
-  if (state.resultsCache && 
-      (now - state.cacheTimestamp) < state.CACHE_DURATION) {
-    return state.resultsCache;
-  }
-
-  const results = [];
-  const seenUrls = new Set();
-  
-  try {
-    // Primary strategy: Target main search result containers
-    const searchContainers = document.querySelectorAll('[data-ved]');
-    
-    for (const container of searchContainers) {
-      // Look for the main title link (h3 parent link)
-      const titleLink = container.querySelector('h3')?.closest('a');
-      
-      if (titleLink?.href && !seenUrls.has(titleLink.href)) {
-        const domain = getDomain(titleLink.href);
-        
-        if (!shouldExcludeUrl(titleLink.href, domain) && 
-            !isSubmenuLink(titleLink, container)) {
-          results.push(titleLink);
-          seenUrls.add(titleLink.href);
-        }
-      }
-      
-      // Also look for other prominent links in the same container
-      const otherLinks = container.querySelectorAll('a[href^="http"]');
-      for (const link of otherLinks) {
-        if (seenUrls.has(link.href) || link === titleLink) continue;
-        
-        const domain = getDomain(link.href);
-        if (!shouldExcludeUrl(link.href, domain)) {
-          const rect = link.getBoundingClientRect();
-          const isProminent = rect.height > 25 && rect.width > 150;
-          const hasGoodText = link.textContent?.trim().length > 10;
-          
-          if (isProminent && hasGoodText && !isSubmenuLink(link, container)) {
-            results.push(link);
-            seenUrls.add(link.href);
-          }
-        }
-      }
-    }
-    
-    // Fallback strategy: Broader search if we don't have many results
-    if (results.length < 8) {
-      const allLinks = document.querySelectorAll('a[href^="http"]');
-      
-      for (const link of allLinks) {
-        if (seenUrls.has(link.href)) continue;
-        
-        const domain = getDomain(link.href);
-        const hasTitle = link.querySelector('h3') || 
-                        link.closest('[data-ved]')?.querySelector('h3');
-        const isVisible = link.offsetHeight > CONFIG.MIN_RESULT_HEIGHT && 
-                        link.offsetWidth > 80;
-        const parentContainer = link.closest('[data-ved]');
-        
-        if (hasTitle && isVisible && parentContainer && 
-            !shouldExcludeUrl(link.href, domain)) {
-          if (!isSubmenuLink(link, parentContainer)) {
-            results.push(link);
-            seenUrls.add(link.href);
-            
-            if (results.length >= CONFIG.MAX_RESULTS) break;
-          }
-        }
-      }
-    }
-  } catch (error) {
-    console.error('Error collecting search results:', error);
-  }
-  
-  // Cache the results
-  const limitedResults = results.slice(0, CONFIG.MAX_RESULTS);
-  state.resultsCache = limitedResults;
-  state.cacheTimestamp = now;
-  
-  return limitedResults;
-}
-
-// ============================================================================
-// RESULT HIGHLIGHTING & NAVIGATION
-// ============================================================================
-
-/**
- * Removes highlighting from the currently selected element
- */
-function clearHighlight() {
-  if (state.selectedElement) {
-    state.selectedElement.style.outline = '';
-    state.selectedElement.style.backgroundColor = '';
-    state.selectedElement.style.boxShadow = '';
-    state.selectedElement.style.borderRadius = '';
-    state.selectedElement = null;
-  }
-}
-
-/**
- * Highlights the selected search result
- * @param {number} index - Index of the result to highlight
- */
-function highlightResult(index) {
   clearHighlight();
-
-  if (index >= 0 && index < state.searchResults.length) {
-    try {
-      state.selectedElement = state.searchResults[index];
-      
-      // Add visual highlight
-      state.selectedElement.style.outline = '3px solid #4285f4';
-      state.selectedElement.style.boxShadow = '0 2px 8px rgba(66, 133, 244, 0.3)';
-      state.selectedElement.style.borderRadius = '4px';
-      
-      // Smart auto-scroll: only scroll if element is not fully visible
-      const rect = state.selectedElement.getBoundingClientRect();
-      const windowHeight = window.innerHeight;
-      const isFullyVisible = rect.top >= 0 && rect.bottom <= windowHeight;
-      const isPartiallyVisible = rect.top < windowHeight && rect.bottom > 0;
-      
-      // Scroll if not fully visible or too close to edges
-      if (!isFullyVisible || 
-          (!isPartiallyVisible || 
-           rect.top < CONFIG.SCROLL_PADDING || 
-           rect.bottom > windowHeight - CONFIG.SCROLL_PADDING)) {
-        state.selectedElement.scrollIntoView({
-          behavior: 'smooth',
-          block: 'center',
-          inline: 'nearest'
-        });
-      }
-    } catch (error) {
-      console.error('Error highlighting result:', error);
-    }
-  }
+  state.currentSelectedIndex = -1;
+  return true;
 }
 
-/**
- * Resets navigation state when switching search types
- */
-function resetNavigationState() {
-  state.currentSelectedIndex = 0;
-  state.searchResults = [];
-  state.isInitialized = false;
-  clearHighlight();
-  state.resultsCache = null;
-  state.cacheTimestamp = 0;
+function initializeWithRetries() {
+  let attempts = 0;
+
+  const attempt = () => {
+    attempts += 1;
+    if (refreshResults({ preserveSelection: false }) || attempts >= CONFIG.INIT_MAX_ATTEMPTS) return;
+    window.setTimeout(attempt, CONFIG.INIT_RETRY_DELAY);
+  };
+
+  attempt();
 }
 
-/**
- * Navigates through search results
- * @param {string} direction - 'up' or 'down'
- */
 function navigateResults(direction) {
-  if (!state.isInitialized && !tryInitializeNavigation()) {
-    return;
-  }
+  if (!state.initialized && !refreshResults({ preserveSelection: false })) return;
 
   if (direction === 'down') {
     state.currentSelectedIndex = Math.min(
-      state.currentSelectedIndex + 1, 
+      state.currentSelectedIndex + 1,
       state.searchResults.length - 1
     );
-  } else if (direction === 'up') {
+  } else if (state.currentSelectedIndex === -1) {
+    state.currentSelectedIndex = state.searchResults.length - 1;
+  } else {
     state.currentSelectedIndex = Math.max(state.currentSelectedIndex - 1, 0);
   }
 
   highlightResult(state.currentSelectedIndex);
 }
 
-/**
- * Visits the currently selected search result
- */
 function visitSelectedResult() {
-  if (!state.isInitialized && !tryInitializeNavigation()) {
-    return;
-  }
-  
-  try {
-    if (state.selectedElement?.href) {
-      window.location.href = state.selectedElement.href;
-    } else if (state.searchResults.length > 0 && state.searchResults[0]?.href) {
-      // Fallback: go to the first result
-      window.location.href = state.searchResults[0].href;
-    }
-  } catch (error) {
-    console.error('Error visiting selected result:', error);
-  }
+  if (!state.selectedElement?.isConnected) return;
+  state.selectedElement.click();
 }
 
-// ============================================================================
-// INITIALIZATION
-// ============================================================================
-
-/**
- * Attempts to initialize search result navigation
- * @returns {boolean} True if initialization was successful
- */
-function tryInitializeNavigation() {
-  if (state.isInitialized) return true;
-  
-  if (!isGoogleSearchPage()) {
-    return false;
-  }
-  
-  // Check if search results are present
-  const hasResults = document.querySelector('[data-ved]') || 
-                    document.querySelector('h3');
-  
-  if (hasResults) {
-    try {
-      state.searchResults = getSearchResults();
-      state.currentSelectedIndex = 0;
-      
-      if (state.searchResults.length > 0) {
-        highlightResult(state.currentSelectedIndex);
-        state.isInitialized = true;
-        return true;
-      }
-    } catch (error) {
-      console.error('Error initializing navigation:', error);
-    }
-  }
-  
-  return false;
+function buildSearchUrl(updates, removals = []) {
+  const url = new URL(window.location.href);
+  for (const key of removals) url.searchParams.delete(key);
+  for (const [key, value] of Object.entries(updates)) url.searchParams.set(key, value);
+  return url.toString();
 }
 
-/**
- * Fast initialization with retry logic
- */
-function fastInitialize() {
-  if (tryInitializeNavigation()) {
-    return;
-  }
-  
-  let attempts = 0;
-  
-  const tryAgain = () => {
-    attempts++;
-    if (tryInitializeNavigation() || attempts >= CONFIG.INIT_MAX_ATTEMPTS) {
-      return;
-    }
-    setTimeout(tryAgain, CONFIG.INIT_RETRY_DELAY);
-  };
-  
-  setTimeout(tryAgain, CONFIG.INIT_RETRY_DELAY);
-}
-
-/**
- * Reinitializes navigation (e.g., after page content changes)
- */
-function reinitializeNavigation() {
-  if (!isGoogleSearchPage()) return;
-  
-  resetNavigationState();
-  fastInitialize();
-}
-
-// ============================================================================
-// SEARCH TYPE SWITCHING
-// ============================================================================
-
-/**
- * Handles switching to a different search type
- * @param {string} key - The keyboard shortcut key pressed
- */
 function switchSearchType(key) {
+  const currentUrl = new URL(window.location.href);
+  const query = currentUrl.searchParams.get('q');
+
+  if (key === 'm') {
+    if (query) window.location.assign(`https://www.google.com/maps/search/${encodeURIComponent(query)}`);
+    return;
+  }
+
+  if (key === 'p') {
+    window.location.assign(buildSearchUrl({ udm: '28' }, ['tbm']));
+    return;
+  }
+
+  if (key === 'f') {
+    window.location.assign(buildSearchUrl({ tbm: 'fin' }, ['udm']));
+    return;
+  }
+
+  if (key === 'o') {
+    const candidates = document.querySelectorAll(
+      '[role="navigation"] a, [role="tablist"] a, a[role="tab"], a[href*="udm=50"]'
+    );
+    const aiModeTab = [...candidates].find((element) => {
+      const label = `${element.textContent || ''} ${element.getAttribute('aria-label') || ''}`;
+      return /ai mode/i.test(label) || element.href?.includes('udm=50');
+    });
+    if (aiModeTab) {
+      aiModeTab.click();
+    } else {
+      window.location.assign(buildSearchUrl({ udm: '50' }, ['tbm']));
+    }
+    return;
+  }
+
   if (!(key in SEARCH_TYPE_MAP)) return;
-  
-  try {
-    const url = new URL(window.location.href);
-    const params = url.searchParams;
-    const searchType = SEARCH_TYPE_MAP[key];
-    const query = params.get('q');
-
-    // Reset navigation state when changing search types
-    resetNavigationState();
-
-    // Special handling for Maps
-    if (key === 'm') {
-      if (query) {
-        window.location.href = `https://www.google.com/maps/search/${encodeURIComponent(query)}`;
-      }
-      return;
-    }
-
-    // Special handling for Finance
-    if (key === 'f') {
-      if (query) {
-        const financeUrl = new URL('https://www.google.com/search');
-        financeUrl.searchParams.set('q', query);
-        financeUrl.searchParams.set('tbm', 'fin');
-        financeUrl.searchParams.set('source', 'lnms');
-        
-        // Preserve language and country settings
-        const hl = params.get('hl');
-        const gl = params.get('gl');
-        if (hl) financeUrl.searchParams.set('hl', hl);
-        if (gl) financeUrl.searchParams.set('gl', gl);
-        
-        window.location.href = financeUrl.toString();
-      }
-      return;
-    }
-
-    // Special handling for Products
-    if (key === 'p') {
-      if (query) {
-        const productUrl = new URL(window.location.href);
-        productUrl.searchParams.set('udm', '28');
-        window.location.href = productUrl.toString();
-      }
-      return;
-    }
-
-    // Special handling for AI Mode - click the AI Mode tab
-    if (key === 'o') {
-      console.log('[AI Mode] Searching for AI Mode tab...');
-      let aiModeTab = null;
-      
-      // Strategy 1: Look in the top navigation/tab area specifically
-      // Google typically puts these tabs in a container near the top
-      const possibleContainers = [
-        ...document.querySelectorAll('[role="navigation"]'),
-        ...document.querySelectorAll('[role="tablist"]'),
-        ...document.querySelectorAll('div[class*="tab"]'),
-        ...document.querySelectorAll('div[jsname]') // Google often uses jsname attributes
-      ];
-      
-      console.log(`[AI Mode] Found ${possibleContainers.length} potential containers`);
-      
-      // Look through containers first (more targeted)
-      for (const container of possibleContainers) {
-        const links = container.querySelectorAll('a, [role="tab"], [role="link"]');
-        
-        for (const link of links) {
-          const text = link.textContent?.trim() || '';
-          const ariaLabel = link.getAttribute('aria-label') || '';
-          
-          console.log(`[AI Mode] Checking element: text="${text}", aria-label="${ariaLabel}"`);
-          
-          // Check if this is the AI Mode tab
-          if (text === 'AI Mode' || 
-              ariaLabel === 'AI Mode' ||
-              text.toLowerCase() === 'ai mode' ||
-              ariaLabel.toLowerCase() === 'ai mode') {
-            aiModeTab = link;
-            console.log('[AI Mode] Found AI Mode tab via container search!');
-            break;
-          }
-        }
-        
-        if (aiModeTab) break;
-      }
-      
-      // Strategy 2: Fallback - search all links on the page
-      if (!aiModeTab) {
-        console.log('[AI Mode] Container search failed, trying global search...');
-        const allLinks = document.querySelectorAll('a[href], [role="tab"], [role="link"]');
-        
-        for (const link of allLinks) {
-          const text = link.textContent?.trim() || '';
-          const ariaLabel = link.getAttribute('aria-label') || '';
-          
-          // More lenient matching
-          if (text === 'AI Mode' || 
-              ariaLabel === 'AI Mode' ||
-              text.toLowerCase() === 'ai mode' ||
-              ariaLabel.toLowerCase() === 'ai mode') {
-            // Make sure it's visible and in the top part of the page
-            const rect = link.getBoundingClientRect();
-            if (rect.top < 300 && link.offsetParent !== null) {
-              aiModeTab = link;
-              console.log('[AI Mode] Found AI Mode tab via global search!');
-              break;
-            }
-          }
-        }
-      }
-      
-      // If found, click it
-      if (aiModeTab) {
-        console.log('[AI Mode] Clicking AI Mode tab...');
-        try {
-          aiModeTab.click();
-          console.log('[AI Mode] Successfully clicked!');
-        } catch (error) {
-          console.error('[AI Mode] Error clicking AI Mode tab:', error);
-          // Fallback: try dispatching a click event
-          const clickEvent = new MouseEvent('click', {
-            bubbles: true,
-            cancelable: true,
-            view: window
-          });
-          aiModeTab.dispatchEvent(clickEvent);
-        }
-      } else {
-        console.warn('[AI Mode] AI Mode tab not found on the page');
-      }
-      return;
-    }
-
-    // Standard search type switching
-    if (searchType && searchType !== 'finance' && searchType !== 'products' && searchType !== 'ai') {
-      params.set('tbm', searchType);
-    } else if (searchType === null) {
-      // 'a' key: switch to "All" by removing search type parameters
-      params.delete('tbm');
-      params.delete('udm');
-      window.location.href = url.toString();
-      return;
-    }
-
-    window.location.href = url.toString();
-  } catch (error) {
-    console.error('Error switching search type:', error);
+  const searchType = SEARCH_TYPE_MAP[key];
+  if (searchType === null) {
+    window.location.assign(buildSearchUrl({}, ['tbm', 'udm']));
+  } else {
+    window.location.assign(buildSearchUrl({ tbm: searchType }, ['udm']));
   }
 }
 
-// ============================================================================
-// EVENT HANDLERS
-// ============================================================================
+function getHelpPanel() {
+  let panel = document.getElementById('gss-help');
+  if (panel) return panel;
 
-/**
- * Main keyboard event handler
- * @param {KeyboardEvent} event - The keyboard event
- */
+  panel = document.createElement('aside');
+  panel.id = 'gss-help';
+  panel.hidden = true;
+  panel.setAttribute('role', 'dialog');
+  panel.setAttribute('aria-label', 'Google Search Shortcuts help');
+  panel.innerHTML = `
+    <header>
+      <span>Google Search Shortcuts</span>
+      <button type="button" aria-label="Close help">&times;</button>
+    </header>
+    <dl>
+      <dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Select a result</dd>
+      <dt><kbd>Enter</kbd></dt><dd>Open selected result</dd>
+      <dt><kbd>A</kbd></dt><dd>All</dd>
+      <dt><kbd>I</kbd></dt><dd>Images</dd>
+      <dt><kbd>V</kbd></dt><dd>Videos</dd>
+      <dt><kbd>N</kbd></dt><dd>News</dd>
+      <dt><kbd>M</kbd></dt><dd>Maps</dd>
+      <dt><kbd>S</kbd></dt><dd>Shopping</dd>
+      <dt><kbd>B</kbd></dt><dd>Books</dd>
+      <dt><kbd>F</kbd></dt><dd>Finance</dd>
+      <dt><kbd>P</kbd></dt><dd>Products</dd>
+      <dt><kbd>O</kbd></dt><dd>AI Mode</dd>
+    </dl>
+  `;
+  panel.querySelector('button').addEventListener('click', () => { panel.hidden = true; });
+  document.body.appendChild(panel);
+  return panel;
+}
+
+function toggleHelp() {
+  const panel = getHelpPanel();
+  panel.hidden = !panel.hidden;
+  if (!panel.hidden) panel.querySelector('button').focus();
+}
+
 function handleKeyDown(event) {
-  if (!isGoogleSearchPage()) return;
-  
-  const target = event.target;
-  const isInInput = isInputField(target);
-  const key = event.key.toLowerCase();
+  if (!isGoogleSearchPage() || event.defaultPrevented || event.isComposing) return;
 
-  // Arrow key navigation (only when not typing)
-  if (!isInInput && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+  if (event.key === 'Escape') {
+    const panel = document.getElementById('gss-help');
+    if (panel && !panel.hidden) {
+      panel.hidden = true;
+      event.preventDefault();
+    }
+    return;
+  }
+
+  if (isTypingTarget(event.target) || hasModifier(event)) return;
+
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault();
     navigateResults(event.key === 'ArrowDown' ? 'down' : 'up');
     return;
   }
 
-  // Enter key to visit selected result (only when not typing)
-  if (event.key === 'Enter' && !isInInput) {
+  if (event.key === 'Enter' && state.selectedElement) {
     event.preventDefault();
     visitSelectedResult();
     return;
   }
 
-  // Don't process search type shortcuts if typing in an input field
-  if (isInInput) {
-    return;
-  }
-
-  // Handle search type shortcuts
-  if (key in SEARCH_TYPE_MAP) {
+  const key = event.key.toLowerCase();
+  if (key in SEARCH_TYPE_MAP || ['m', 'f', 'p', 'o'].includes(key)) {
     event.preventDefault();
     switchSearchType(key);
   }
 }
 
-// ============================================================================
-// INITIALIZATION & SETUP
-// ============================================================================
-
-/**
- * Sets up mutation observer for dynamic content
- */
 function setupMutationObserver() {
-  if (!isGoogleSearchPage()) return;
-  
-  let timeoutId;
-  
-  const observer = new MutationObserver(() => {
-    if (isGoogleSearchPage() && !state.isInitialized) {
-      clearTimeout(timeoutId);
-      timeoutId = setTimeout(() => {
-        fastInitialize();
-      }, CONFIG.MUTATION_DEBOUNCE);
-    }
+  const observer = new MutationObserver((mutations) => {
+    const hasRelevantChanges = mutations.some((mutation) =>
+      [...mutation.addedNodes, ...mutation.removedNodes].some((node) =>
+        node instanceof Element && node.id !== 'gss-help' && node.id !== 'gss-styles'
+      )
+    );
+    if (!hasRelevantChanges) return;
+
+    clearTimeout(state.mutationTimeout);
+    state.mutationTimeout = window.setTimeout(() => refreshResults(), CONFIG.MUTATION_DEBOUNCE);
   });
-  
-  try {
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true
-    });
-  } catch (error) {
-    console.error('Error setting up mutation observer:', error);
-  }
+
+  observer.observe(document.body, { childList: true, subtree: true });
 }
 
-/**
- * Main initialization function
- */
 function initialize() {
-  // Set up keyboard event listener
+  if (!isGoogleSearchPage()) return;
+
+  ensureStyles();
   document.addEventListener('keydown', handleKeyDown);
-  
-  // Initialize immediately if DOM is ready
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-      fastInitialize();
-      setupMutationObserver();
-    });
-  } else {
-    fastInitialize();
-    setupMutationObserver();
-  }
-  
-  // Also try when page is fully loaded
-  window.addEventListener('load', () => {
-    if (!state.isInitialized) {
-      fastInitialize();
-    }
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message?.type === 'toggle-help') toggleHelp();
   });
-  
-  // Reinitialize on navigation (for SPAs)
+
+  initializeWithRetries();
+  setupMutationObserver();
+
   let lastUrl = window.location.href;
-  setInterval(() => {
-    const currentUrl = window.location.href;
-    if (currentUrl !== lastUrl) {
-      lastUrl = currentUrl;
-      reinitializeNavigation();
-    }
+  window.setInterval(() => {
+    if (window.location.href === lastUrl) return;
+    lastUrl = window.location.href;
+    clearHighlight();
+    state.currentSelectedIndex = -1;
+    state.initialized = false;
+    initializeWithRetries();
   }, 500);
 }
 
-// Start the extension
 initialize();

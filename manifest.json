@@ -1,10 +1,9 @@
 {
     "manifest_version": 3,
     "name": "Google Search Shortcuts",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "description": "Navigate Google search results with keyboard shortcuts. Use letter keys (I=Images, N=News, M=Maps, etc.) and arrow keys to quickly browse and select search results.",
     "author": "Amir",
-    "homepage_url": "https://github.com/yourusername/google-search-shortcuts",
     "icons": {
       "16": "icon16.png",
       "32": "icon32.png",
@@ -21,14 +20,9 @@
         "run_at": "document_end"
       }
     ],
-    "permissions": [
-      "activeTab"
-    ],
-    
-    "host_permissions": [
-      "https://www.google.com/*",
-      "https://google.com/*"
-    ],
+    "background": {
+      "service_worker": "background.js"
+    },
     "action": {
       "default_title": "Google Search Shortcuts",
       "default_icon": {
@@ -47,15 +41,5 @@
         "description": "Open Google Search Shortcuts help"
       }
     },
-    "web_accessible_resources": [
-      {
-        "resources": ["*.png", "*.css"],
-        "matches": ["https://www.google.com/*"]
-      }
-    ],
-    "content_security_policy": {
-      "extension_pages": "script-src 'self'; object-src 'self'"
-    },
     "minimum_chrome_version": "88"
-  }
-  
+}
