@@ -1,5 +1,5 @@
 /**
- * Google Search Shortcuts
+ * Search Navigator for Google
  * Keyboard navigation and search-vertical shortcuts for Google Search.
  */
 
@@ -301,10 +301,10 @@ function getHelpPanel() {
   panel.id = 'gss-help';
   panel.hidden = true;
   panel.setAttribute('role', 'dialog');
-  panel.setAttribute('aria-label', 'Google Search Shortcuts help');
+  panel.setAttribute('aria-label', 'Search Navigator help');
   panel.innerHTML = `
     <header>
-      <span>Google Search Shortcuts</span>
+      <span>Search Navigator</span>
       <button type="button" aria-label="Close help">&times;</button>
     </header>
     <dl>
