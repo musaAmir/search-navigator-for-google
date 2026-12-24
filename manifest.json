@@ -2,7 +2,7 @@
     "manifest_version": 3,
     "name": "Search Navigator for Google",
     "short_name": "Search Nav",
-    "version": "1.3.0",
+    "version": "1.4.0",
     "description": "Navigate Google Search results and switch search modes with simple keyboard shortcuts.",
     "author": "Amir",
     "icons": {
