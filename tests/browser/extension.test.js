@@ -122,14 +122,13 @@ test('changes on the page do not scroll it or move the focus', async () => {
 
 test('Chrome gives the help shortcut its keys', async () => {
   const commands = await worker.evaluate(() => chrome.commands.getAll());
-  assert.notEqual(commands.find((c) => c.name === '_execute_action').shortcut, '');
+  assert.equal(commands.find((c) => c.name === '_execute_action').shortcut, 'Alt+G');
 });
 
 test('the help shortcut opens the help, and Escape closes it', async () => {
   await search('q=cats');
-  const [command] = await worker.evaluate(() => chrome.commands.getAll());
   await focusWindow(page);
-  xdotool('key', command.shortcut.toLowerCase() || 'ctrl+shift+g');
+  xdotool('key', 'alt+g');
   await until(() => page.isVisible('#gss-help'), 'the help panel');
   await page.keyboard.press('Escape');
   assert.equal(await page.isVisible('#gss-help'), false);

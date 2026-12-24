@@ -23,7 +23,7 @@ They work on Google Search pages when you aren't typing in a field.
 | `F` | Google Finance start page |
 | `O` | AI Mode |
 
-Click the toolbar icon, or press `Cmd`/`Ctrl` + `Shift` + `G`, to see the list on the page. Change that shortcut at `chrome://extensions/shortcuts`.
+Click the toolbar icon, or press `Alt` + `G` (`Option` + `G` on a Mac), to see the list on the page. Change that shortcut at `chrome://extensions/shortcuts`.
 
 ## Install from source
 
