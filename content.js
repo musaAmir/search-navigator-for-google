@@ -3,14 +3,17 @@
  * Keyboard navigation and search-vertical shortcuts for Google Search.
  */
 
+// Google redirects these older tbm values to whatever each tab uses today.
 const SEARCH_TYPE_MAP = {
-  a: null,
-  i: 'isch',
-  v: 'vid',
-  n: 'nws',
-  s: 'shop',
-  b: 'bks'
+  a: {},
+  i: { tbm: 'isch' },
+  v: { tbm: 'vid' },
+  n: { tbm: 'nws' },
+  b: { tbm: 'bks' },
+  w: { udm: 'web' }
 };
+const OTHER_SHORTCUTS = ['m', 'f', 's', 'p', 'o'];
+const RESULTS_PER_PAGE = 10;
 
 const CONFIG = {
   MAX_RESULTS: 20,
@@ -38,8 +41,9 @@ function isTypingTarget(target) {
 
   return Boolean(
     target.closest(
-      'input, textarea, select, [contenteditable]:not([contenteditable="false"]), ' +
-      '[role="textbox"], [role="searchbox"], [role="combobox"]'
+      'input, textarea, select, video, audio, [contenteditable]:not([contenteditable="false"]), ' +
+      '[role="textbox"], [role="searchbox"], [role="combobox"], ' +
+      '[role="menu"], [role="listbox"], [role="slider"]'
     )
   );
 }
@@ -173,7 +177,15 @@ function highlightResult(index) {
 
   state.selectedElement = element;
   element.classList.add('gss-selected-result');
+}
 
+// Focus makes screen readers announce the result, and lets the browser handle
+// Cmd/Ctrl+Enter (new tab) and Shift+Enter (new window) on its own.
+function revealSelectedResult() {
+  const element = state.selectedElement;
+  if (!element) return;
+
+  element.focus({ preventScroll: true });
   const rect = element.getBoundingClientRect();
   if (rect.top < CONFIG.SCROLL_PADDING ||
       rect.bottom > window.innerHeight - CONFIG.SCROLL_PADDING) {
@@ -198,6 +210,8 @@ function refreshResults({ preserveSelection = true } = {}) {
     const newIndex = results.findIndex((result) => result.href === selectedUrl);
     if (newIndex >= 0) {
       state.currentSelectedIndex = newIndex;
+      // Google keeps changing the page. Only mark the result here: scrolling or moving
+      // focus would pull the user back while they read or type elsewhere.
       highlightResult(newIndex);
       return true;
     }
@@ -220,21 +234,24 @@ function initializeWithRetries() {
   attempt();
 }
 
+// Returns false when there is nothing to move to, so the arrow key can scroll as usual.
 function navigateResults(direction) {
-  if (!state.initialized && !refreshResults({ preserveSelection: false })) return;
+  if (!state.initialized && !refreshResults({ preserveSelection: false })) return false;
 
+  const last = state.searchResults.length - 1;
+  const current = state.currentSelectedIndex;
+  let next;
   if (direction === 'down') {
-    state.currentSelectedIndex = Math.min(
-      state.currentSelectedIndex + 1,
-      state.searchResults.length - 1
-    );
-  } else if (state.currentSelectedIndex === -1) {
-    state.currentSelectedIndex = state.searchResults.length - 1;
+    next = current + 1;
   } else {
-    state.currentSelectedIndex = Math.max(state.currentSelectedIndex - 1, 0);
+    next = current === -1 ? last : current - 1;
   }
+  if (next < 0 || next > last) return false;
 
-  highlightResult(state.currentSelectedIndex);
+  state.currentSelectedIndex = next;
+  highlightResult(next);
+  revealSelectedResult();
+  return true;
 }
 
 function visitSelectedResult() {
@@ -242,55 +259,90 @@ function visitSelectedResult() {
   state.selectedElement.click();
 }
 
-function buildSearchUrl(updates, removals = []) {
+// Enter and the side arrows belong to whatever has focus, such as a link the user reached
+// with Tab or a row of images. Only use them when that is nothing, or our own selection.
+function isFocusFree() {
+  const focused = document.activeElement;
+  return !focused || focused === document.body || focused === state.selectedElement;
+}
+
+function getPageOffset(url) {
+  return Number(new URL(url, window.location.href).searchParams.get('start')) || 0;
+}
+
+// Returns false when Google shows no link to that page of results.
+function goToPage(step) {
+  const target = getPageOffset(window.location.href) + step * RESULTS_PER_PAGE;
+  if (target < 0) return false;
+
+  const link = [...document.querySelectorAll('a[href*="/search?"]')].find((element) => {
+    const url = new URL(element.href, window.location.href);
+    return url.searchParams.get('q') === new URL(window.location.href).searchParams.get('q') &&
+      /[?&]start=\d/.test(url.search) &&
+      getPageOffset(url) === target;
+  });
+  if (!link) return false;
+
+  navigateTo(link.href);
+  return true;
+}
+
+function navigateTo(url) {
+  window.location.assign(url);
+}
+
+// Same search in another tab. 'start' has to go too: it is the page number, and carrying
+// it over opened page 3 of Images for someone on page 3 of All.
+function buildSearchUrl(params) {
   const url = new URL(window.location.href);
-  for (const key of removals) url.searchParams.delete(key);
-  for (const [key, value] of Object.entries(updates)) url.searchParams.set(key, value);
+  for (const key of ['tbm', 'udm', 'start']) url.searchParams.delete(key);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   return url.toString();
 }
 
+function findSearchTab(matches) {
+  const links = document.querySelectorAll('[role="navigation"] a[href], [role="tablist"] a[href]');
+  return [...links].find((element) => {
+    const url = new URL(element.href, window.location.href);
+    return matches(url.searchParams, element);
+  });
+}
+
 function switchSearchType(key) {
-  const currentUrl = new URL(window.location.href);
-  const query = currentUrl.searchParams.get('q');
+  const query = new URL(window.location.href).searchParams.get('q');
 
   if (key === 'm') {
-    if (query) window.location.assign(`https://www.google.com/maps/search/${encodeURIComponent(query)}`);
-    return;
-  }
-
-  if (key === 'p') {
-    window.location.assign(buildSearchUrl({ udm: '28' }, ['tbm']));
+    if (query) navigateTo(`https://www.google.com/maps/search/${encodeURIComponent(query)}`);
     return;
   }
 
   if (key === 'f') {
-    window.location.assign(buildSearchUrl({ tbm: 'fin' }, ['udm']));
+    // Google Finance has no search address any more: tbm=fin drops the search and lands here.
+    navigateTo('https://www.google.com/finance');
+    return;
+  }
+
+  if (key === 's' || key === 'p') {
+    // Google doesn't offer Shopping everywhere, and tbm=shop now falls back to All.
+    const tab = findSearchTab((params) => params.get('udm') === '28' || params.get('tbm') === 'shop');
+    navigateTo(tab ? tab.href : buildSearchUrl({ udm: '28' }));
     return;
   }
 
   if (key === 'o') {
-    const candidates = document.querySelectorAll(
-      '[role="navigation"] a, [role="tablist"] a, a[role="tab"], a[href*="udm=50"]'
+    const tab = findSearchTab((params, element) =>
+      params.get('udm') === '50' ||
+      /ai mode/i.test(`${element.textContent || ''} ${element.getAttribute('aria-label') || ''}`)
     );
-    const aiModeTab = [...candidates].find((element) => {
-      const label = `${element.textContent || ''} ${element.getAttribute('aria-label') || ''}`;
-      return /ai mode/i.test(label) || element.href?.includes('udm=50');
-    });
-    if (aiModeTab) {
-      aiModeTab.click();
+    if (tab) {
+      tab.click();
     } else {
-      window.location.assign(buildSearchUrl({ udm: '50' }, ['tbm']));
+      navigateTo(buildSearchUrl({ udm: '50' }));
     }
     return;
   }
 
-  if (!(key in SEARCH_TYPE_MAP)) return;
-  const searchType = SEARCH_TYPE_MAP[key];
-  if (searchType === null) {
-    window.location.assign(buildSearchUrl({}, ['tbm', 'udm']));
-  } else {
-    window.location.assign(buildSearchUrl({ tbm: searchType }, ['udm']));
-  }
+  navigateTo(buildSearchUrl(SEARCH_TYPE_MAP[key]));
 }
 
 function getHelpPanel() {
@@ -309,28 +361,42 @@ function getHelpPanel() {
     </header>
     <dl>
       <dt><kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Select a result</dd>
-      <dt><kbd>Enter</kbd></dt><dd>Open selected result</dd>
+      <dt><kbd>Enter</kbd></dt><dd>Open selected result (with Cmd/Ctrl: new tab)</dd>
+      <dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>Previous or next page</dd>
       <dt><kbd>A</kbd></dt><dd>All</dd>
       <dt><kbd>I</kbd></dt><dd>Images</dd>
       <dt><kbd>V</kbd></dt><dd>Videos</dd>
       <dt><kbd>N</kbd></dt><dd>News</dd>
+      <dt><kbd>W</kbd></dt><dd>Web links only</dd>
       <dt><kbd>M</kbd></dt><dd>Maps</dd>
       <dt><kbd>S</kbd></dt><dd>Shopping</dd>
       <dt><kbd>B</kbd></dt><dd>Books</dd>
-      <dt><kbd>F</kbd></dt><dd>Finance</dd>
-      <dt><kbd>P</kbd></dt><dd>Products</dd>
+      <dt><kbd>F</kbd></dt><dd>Finance (start page)</dd>
       <dt><kbd>O</kbd></dt><dd>AI Mode</dd>
     </dl>
   `;
-  panel.querySelector('button').addEventListener('click', () => { panel.hidden = true; });
+  panel.querySelector('button').addEventListener('click', closeHelp);
   document.body.appendChild(panel);
   return panel;
 }
 
+let focusBeforeHelp = null;
+
 function toggleHelp() {
   const panel = getHelpPanel();
-  panel.hidden = !panel.hidden;
-  if (!panel.hidden) panel.querySelector('button').focus();
+  if (!panel.hidden) {
+    closeHelp();
+    return;
+  }
+  focusBeforeHelp = document.activeElement;
+  panel.hidden = false;
+  panel.querySelector('button').focus();
+}
+
+function closeHelp() {
+  document.getElementById('gss-help').hidden = true;
+  focusBeforeHelp?.focus?.({ preventScroll: true });
+  focusBeforeHelp = null;
 }
 
 function handleKeyDown(event) {
@@ -339,7 +405,7 @@ function handleKeyDown(event) {
   if (event.key === 'Escape') {
     const panel = document.getElementById('gss-help');
     if (panel && !panel.hidden) {
-      panel.hidden = true;
+      closeHelp();
       event.preventDefault();
     }
     return;
@@ -348,19 +414,26 @@ function handleKeyDown(event) {
   if (isTypingTarget(event.target) || hasModifier(event)) return;
 
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-    event.preventDefault();
-    navigateResults(event.key === 'ArrowDown' ? 'down' : 'up');
+    if (navigateResults(event.key === 'ArrowDown' ? 'down' : 'up')) event.preventDefault();
     return;
   }
 
-  if (event.key === 'Enter' && state.selectedElement) {
+  // The rest leave the page, so a held key must not fire more than once.
+  if (event.repeat) return;
+
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    if (isFocusFree() && goToPage(event.key === 'ArrowRight' ? 1 : -1)) event.preventDefault();
+    return;
+  }
+
+  if (event.key === 'Enter' && state.selectedElement && isFocusFree()) {
     event.preventDefault();
     visitSelectedResult();
     return;
   }
 
   const key = event.key.toLowerCase();
-  if (key in SEARCH_TYPE_MAP || ['m', 'f', 'p', 'o'].includes(key)) {
+  if (key in SEARCH_TYPE_MAP || OTHER_SHORTCUTS.includes(key)) {
     event.preventDefault();
     switchSearchType(key);
   }
