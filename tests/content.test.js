@@ -171,3 +171,138 @@ test('help opens, closes on Escape and gives focus back', withPage({}, (page) =>
   assert.equal(page.$('#gss-help').hidden, true);
   assert.equal(page.window.document.activeElement.id, 'r1');
 }));
+
+// Adds a result list the way Google does it: all elements are new, even for the same links.
+const showResults = (page, html) => { page.$('#search').innerHTML = html; };
+const result = (id, href = `https://${id}.example/`) => `<a id="${id}" href="${href}"><h3>${id}</h3></a>`;
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('nothing fires while typing in a shadow root', withPage({}, (page) => {
+  const host = page.window.document.createElement('div');
+  page.window.document.body.append(host);
+  const box = page.window.document.createElement('input');
+  host.attachShadow({ mode: 'open' }).append(box);
+  for (const key of ['i', 'ArrowDown']) {
+    box.dispatchEvent(new page.window.KeyboardEvent('keydown', {
+      key, bubbles: true, cancelable: true, composed: true
+    }));
+  }
+  assert.deepEqual(page.visited, []);
+  assert.equal(page.selected(), undefined);
+}));
+
+test('keys are left to a modal dialog', withPage({
+  body: RESULTS + '<div role="dialog" aria-modal="true"><button id="ok">OK</button></div>'
+}, (page) => {
+  page.$('#ok').focus();
+  page.press('i');
+  assert.equal(page.press('ArrowDown').defaultPrevented, false);
+  assert.deepEqual(page.visited, []);
+}));
+
+test('arrows and Enter work right after Google replaces the results', withPage({}, (page) => {
+  page.press('ArrowDown');
+  showResults(page, result('new') + RESULTS);
+  page.press('ArrowDown');
+  assert.equal(page.selected(), 'r2');
+  showResults(page, result('new') + RESULTS);
+  page.press('Enter');
+  assert.deepEqual(page.clicked, ['r2']);
+}));
+
+test('Enter opens nothing when the selected result is gone', withPage({}, (page) => {
+  page.press('ArrowDown');
+  showResults(page, result('new'));
+  page.press('Enter');
+  assert.deepEqual(page.clicked, []);
+}));
+
+test('the selection survives Google rewriting its link to a redirect', withPage({}, async (page) => {
+  page.press('ArrowDown');
+  page.press('ArrowDown');
+  page.$('#r2').href = '/url?sa=t&url=https%3A%2F%2Ftwo.example%2F';
+  showResults(page, RESULTS);
+  await wait(260);
+  assert.equal(page.selected(), 'r2');
+}));
+
+test('Enter does not open a result from the previous search', withPage({}, (page) => {
+  page.press('ArrowDown');
+  page.window.history.pushState(null, '', '/search?q=dogs');
+  assert.equal(page.press('Enter').defaultPrevented, true);
+  assert.deepEqual(page.clicked, []);
+  assert.equal(page.selected(), undefined);
+}));
+
+test('a result from the previous search does not keep focus', withPage({}, async (page) => {
+  page.press('ArrowDown');
+  page.window.history.pushState(null, '', '/search?q=dogs');
+  await wait(600);
+  assert.notEqual(page.window.document.activeElement.id, 'r1');
+}));
+
+test('a new search starts from its first result', withPage({}, (page) => {
+  page.press('ArrowDown');
+  page.press('ArrowDown');
+  page.window.history.pushState(null, '', '/search?q=dogs');
+  showResults(page, result('a') + result('b'));
+  page.press('ArrowDown');
+  assert.equal(page.selected(), 'a');
+}));
+
+test('a change of only the hash keeps the selection, and is not carried to another tab',
+  withPage({}, async (page) => {
+    page.press('ArrowDown');
+    page.window.history.pushState(null, '', '#sv=panel');
+    await wait(600);
+    assert.equal(page.selected(), 'r1');
+    page.press('i');
+    assert.deepEqual(page.visited, ['https://www.google.com/search?q=cats&tbm=isch']);
+  }));
+
+test('new results are found while the page keeps changing', withPage({}, async (page) => {
+  const { document } = page.window;
+  const timer = setInterval(() => document.body.append(document.createElement('i')), 50);
+  page.$('#search').insertAdjacentHTML('beforeend', result('r4'));
+  await wait(800);
+  clearInterval(timer);
+  for (let i = 0; i < 4; i += 1) page.press('ArrowDown');
+  assert.equal(page.selected(), 'r4');
+}));
+
+test('News results can be selected', withPage({
+  query: 'q=cats&tbm=nws',
+  body: '<div id="search"><a id="n1" href="https://news.example/"><div role="heading">One</div></a></div>'
+}, (page) => {
+  page.press('ArrowDown');
+  assert.equal(page.selected(), 'n1');
+}));
+
+test('results on Google subdomains and past the twentieth can be selected', withPage({
+  body: `<div id="search">${result('docs', 'https://developers.google.com/search/docs')}
+    ${Array.from({ length: 21 }, (_, i) => result(`x${i + 1}`)).join('')}</div>`
+}, (page) => {
+  page.press('ArrowDown');
+  assert.equal(page.selected(), 'docs');
+  for (let i = 0; i < 21; i += 1) page.press('ArrowDown');
+  assert.equal(page.selected(), 'x21');
+}));
+
+test('closing help leaves focus alone when the user has moved on',
+  withPage({ body: '<input id="box">' + RESULTS }, (page) => {
+    page.press('ArrowDown');
+    page.message({ type: 'toggle-help' });
+    page.$('#box').focus();
+    page.press('Escape');
+    assert.equal(page.$('#gss-help').hidden, true);
+    assert.equal(page.window.document.activeElement.id, 'box');
+  }));
+
+test('a selection made while results are still loading is kept', withPage({
+  body: '<div id="search"></div>'
+}, async (page) => {
+  showResults(page, RESULTS);
+  page.press('ArrowDown');
+  await wait(150);
+  assert.equal(page.selected(), 'r1');
+}));
