@@ -16,10 +16,10 @@ const OTHER_SHORTCUTS = ['m', 'f', 's', 'p', 'o'];
 const RESULTS_PER_PAGE = 10;
 
 const CONFIG = {
-  MAX_RESULTS: 20,
   INIT_RETRY_DELAY: 100,
   INIT_MAX_ATTEMPTS: 20,
   MUTATION_DEBOUNCE: 200,
+  MUTATION_MAX_WAIT: 500,
   SCROLL_PADDING: 100
 };
 
@@ -28,22 +28,50 @@ const state = {
   searchResults: [],
   selectedElement: null,
   initialized: false,
-  mutationTimeout: null
+  pageUrl: getPageUrl(),
+  initTimeout: null,
+  mutationTimeout: null,
+  mutationDeadline: null
 };
+
+// Google changes only the hash for side panels (#sv=...); the results stay the same.
+function getPageUrl() {
+  return window.location.href.split('#')[0];
+}
 
 function isGoogleSearchPage() {
   const hostname = window.location.hostname.replace(/^www\./, '');
   return hostname === 'google.com' && window.location.pathname === '/search';
 }
 
-function isTypingTarget(target) {
-  if (!(target instanceof Element)) return false;
+// Like closest(), but continues from a shadow root to the element that hosts it.
+function closestAcrossShadow(element, selector) {
+  for (let current = element; current instanceof Element; current = current.getRootNode().host) {
+    const match = current.closest(selector);
+    if (match) return match;
+  }
+  return null;
+}
 
+// The element an event really came from. event.target stops at the shadow host.
+function getEventTarget(event) {
+  return event.composedPath()[0] ?? event.target;
+}
+
+function getFocusedElement() {
+  let element = document.activeElement;
+  while (element?.shadowRoot?.activeElement) element = element.shadowRoot.activeElement;
+  return element;
+}
+
+// Anything that handles keys by itself: text fields, players, open menus and modal dialogs.
+function isTypingTarget(target) {
   return Boolean(
-    target.closest(
+    closestAcrossShadow(
+      target,
       'input, textarea, select, video, audio, [contenteditable]:not([contenteditable="false"]), ' +
       '[role="textbox"], [role="searchbox"], [role="combobox"], ' +
-      '[role="menu"], [role="listbox"], [role="slider"]'
+      '[role="menu"], [role="listbox"], [role="slider"], [role="dialog"][aria-modal="true"]'
     )
   );
 }
@@ -52,14 +80,30 @@ function hasModifier(event) {
   return event.altKey || event.ctrlKey || event.metaKey || event.shiftKey;
 }
 
+// Google may rewrite a result link to google.com/url?url=<destination> when it is pressed.
+function getDestinationUrl(rawUrl) {
+  const url = new URL(rawUrl, window.location.href);
+  if (url.hostname.replace(/^www\./, '') !== 'google.com' || url.pathname !== '/url') return url;
+
+  const destination = url.searchParams.get('url') || url.searchParams.get('q');
+  return destination ? new URL(destination, url) : url;
+}
+
+function isSameLink(a, b) {
+  try {
+    return getDestinationUrl(a.href).href === getDestinationUrl(b.href).href;
+  } catch {
+    return false;
+  }
+}
+
 function shouldExcludeUrl(rawUrl) {
   try {
-    const url = new URL(rawUrl, window.location.href);
+    const url = getDestinationUrl(rawUrl);
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return true;
 
     const hostname = url.hostname.replace(/^www\./, '');
-    const isGoogleHost = hostname === 'google.com' || hostname.endsWith('.google.com');
-    if (!isGoogleHost) return false;
+    if (hostname !== 'google.com') return false;
 
     return url.pathname === '/url' ||
       url.pathname === '/search' ||
@@ -83,16 +127,17 @@ function getSearchResults() {
   const results = [];
   const seenUrls = new Set();
 
-  for (const heading of root.querySelectorAll('h3')) {
+  // The News tab marks its result titles with role="heading" and has no h3s.
+  const isNews = new URL(window.location.href).searchParams.get('tbm') === 'nws';
+  for (const heading of root.querySelectorAll(isNews ? 'h3, a[href] [role="heading"]' : 'h3')) {
     const link = heading.closest('a[href]');
     if (!link || !link.href || !isVisible(link) || shouldExcludeUrl(link.href)) continue;
 
-    const normalizedUrl = new URL(link.href, window.location.href).href;
+    const normalizedUrl = getDestinationUrl(link.href).href;
     if (seenUrls.has(normalizedUrl)) continue;
 
     results.push(link);
     seenUrls.add(normalizedUrl);
-    if (results.length >= CONFIG.MAX_RESULTS) break;
   }
 
   return results;
@@ -116,6 +161,8 @@ function ensureStyles() {
       top: 72px;
       right: 24px;
       width: min(340px, calc(100vw - 48px));
+      max-height: calc(100vh - 96px);
+      overflow-y: auto;
       box-sizing: border-box;
       padding: 18px;
       border: 1px solid #dadce0;
@@ -193,8 +240,8 @@ function revealSelectedResult() {
   }
 }
 
-function refreshResults({ preserveSelection = true } = {}) {
-  const selectedUrl = preserveSelection ? state.selectedElement?.href : null;
+function refreshResults() {
+  const selected = state.selectedElement;
   const results = getSearchResults();
 
   state.searchResults = results;
@@ -206,8 +253,8 @@ function refreshResults({ preserveSelection = true } = {}) {
     return false;
   }
 
-  if (selectedUrl) {
-    const newIndex = results.findIndex((result) => result.href === selectedUrl);
+  if (selected) {
+    const newIndex = results.findIndex((result) => result === selected || isSameLink(result, selected));
     if (newIndex >= 0) {
       state.currentSelectedIndex = newIndex;
       // Google keeps changing the page. Only mark the result here: scrolling or moving
@@ -227,16 +274,34 @@ function initializeWithRetries() {
 
   const attempt = () => {
     attempts += 1;
-    if (refreshResults({ preserveSelection: false }) || attempts >= CONFIG.INIT_MAX_ATTEMPTS) return;
-    window.setTimeout(attempt, CONFIG.INIT_RETRY_DELAY);
+    if (refreshResults() || attempts >= CONFIG.INIT_MAX_ATTEMPTS) return;
+    state.initTimeout = window.setTimeout(attempt, CONFIG.INIT_RETRY_DELAY);
   };
 
+  clearTimeout(state.initTimeout);
   attempt();
+}
+
+// Starts over when Google has switched to another search without reloading the page.
+function handleUrlChange() {
+  const pageUrl = getPageUrl();
+  if (pageUrl === state.pageUrl) return false;
+
+  state.pageUrl = pageUrl;
+  // The old result must not keep focus, or Enter would still open it.
+  if (state.selectedElement && document.activeElement === state.selectedElement) state.selectedElement.blur();
+  clearHighlight();
+  state.currentSelectedIndex = -1;
+  state.initialized = false;
+  initializeWithRetries();
+  return true;
 }
 
 // Returns false when there is nothing to move to, so the arrow key can scroll as usual.
 function navigateResults(direction) {
-  if (!state.initialized && !refreshResults({ preserveSelection: false })) return false;
+  // Google may have replaced the results since the last refresh.
+  const isStale = !state.initialized || state.searchResults.some((result) => !result.isConnected);
+  if (isStale && !refreshResults()) return false;
 
   const last = state.searchResults.length - 1;
   const current = state.currentSelectedIndex;
@@ -255,8 +320,9 @@ function navigateResults(direction) {
 }
 
 function visitSelectedResult() {
-  if (!state.selectedElement?.isConnected) return;
-  state.selectedElement.click();
+  // If Google has just replaced the element, this finds the new one for the same link.
+  if (!state.selectedElement?.isConnected) refreshResults();
+  state.selectedElement?.click();
 }
 
 // Enter and the side arrows belong to whatever has focus, such as a link the user reached
@@ -295,6 +361,7 @@ function navigateTo(url) {
 // it over opened page 3 of Images for someone on page 3 of All.
 function buildSearchUrl(params) {
   const url = new URL(window.location.href);
+  url.hash = '';
   for (const key of ['tbm', 'udm', 'start']) url.searchParams.delete(key);
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   return url.toString();
@@ -388,14 +455,17 @@ function toggleHelp() {
     closeHelp();
     return;
   }
-  focusBeforeHelp = document.activeElement;
+  focusBeforeHelp = getFocusedElement();
   panel.hidden = false;
   panel.querySelector('button').focus();
 }
 
 function closeHelp() {
-  document.getElementById('gss-help').hidden = true;
-  focusBeforeHelp?.focus?.({ preventScroll: true });
+  const panel = document.getElementById('gss-help');
+  // Leave focus alone if the user has already moved on, for example to the search box.
+  const hadFocus = panel.contains(document.activeElement);
+  panel.hidden = true;
+  if (hadFocus) focusBeforeHelp?.focus?.({ preventScroll: true });
   focusBeforeHelp = null;
 }
 
@@ -411,7 +481,14 @@ function handleKeyDown(event) {
     return;
   }
 
-  if (isTypingTarget(event.target) || hasModifier(event)) return;
+  if (isTypingTarget(getEventTarget(event)) || hasModifier(event)) return;
+
+  // Enter pressed on the old selection must not open it in the new search.
+  const wasOnSelection = state.selectedElement && document.activeElement === state.selectedElement;
+  if (handleUrlChange() && event.key === 'Enter' && wasOnSelection) {
+    event.preventDefault();
+    return;
+  }
 
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     if (navigateResults(event.key === 'ArrowDown' ? 'down' : 'up')) event.preventDefault();
@@ -448,8 +525,14 @@ function setupMutationObserver() {
     );
     if (!hasRelevantChanges) return;
 
+    // Wait for a pause in the changes, but not forever: some pages never stop changing.
+    state.mutationDeadline ??= Date.now() + CONFIG.MUTATION_MAX_WAIT;
+    const delay = Math.min(CONFIG.MUTATION_DEBOUNCE, Math.max(0, state.mutationDeadline - Date.now()));
     clearTimeout(state.mutationTimeout);
-    state.mutationTimeout = window.setTimeout(() => refreshResults(), CONFIG.MUTATION_DEBOUNCE);
+    state.mutationTimeout = window.setTimeout(() => {
+      state.mutationDeadline = null;
+      refreshResults();
+    }, delay);
   });
 
   observer.observe(document.body, { childList: true, subtree: true });
@@ -467,15 +550,7 @@ function initialize() {
   initializeWithRetries();
   setupMutationObserver();
 
-  let lastUrl = window.location.href;
-  window.setInterval(() => {
-    if (window.location.href === lastUrl) return;
-    lastUrl = window.location.href;
-    clearHighlight();
-    state.currentSelectedIndex = -1;
-    state.initialized = false;
-    initializeWithRetries();
-  }, 500);
+  window.setInterval(handleUrlChange, 500);
 }
 
 initialize();
